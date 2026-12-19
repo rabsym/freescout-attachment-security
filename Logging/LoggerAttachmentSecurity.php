@@ -24,7 +24,7 @@ use Monolog\Formatter\LineFormatter;
  * @category Logging
  * @author   Raimundo Alba
  * @license  MIT
- * @version  3.4.0
+ * @version  3.7.0
  * @since    3.3.0
  */
 class LoggerAttachmentSecurity

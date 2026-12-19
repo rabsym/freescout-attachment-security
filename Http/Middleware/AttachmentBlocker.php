@@ -2,7 +2,6 @@
 
 namespace Modules\AttachmentSecurity\Http\Middleware;
 
-use Closure;
 use Module;
 use Modules\AttachmentSecurity\Services\ArchiveScanner;
 use Modules\AttachmentSecurity\Logging\LoggerAttachmentSecurity;
@@ -16,7 +15,7 @@ use Modules\AttachmentSecurity\Logging\LoggerAttachmentSecurity;
  *
  * @package Modules\AttachmentSecurity
  * @author  Raimundo Alba
- * @version 3.4.0
+ * @version 3.7.0
  */
 class AttachmentBlocker
 {
@@ -29,41 +28,39 @@ class AttachmentBlocker
     const UNREADABLE_MODE_ALLOW = 'allow';
 
     /**
-     * Handle an incoming request.
+     * Inspect a successful attachment download response.
+     *
+     * v3.7.0: Called from the 'middleware.web.custom_handle.response' filter,
+     * i.e. after FreeScout has validated the attachment id/token. The file
+     * name is taken from the database record, never from the request URL,
+     * so URL tricks (trailing whitespace, missing id) cannot bypass the checks.
      *
      * @param  \Illuminate\Http\Request  $request
-     * @param  \Closure  $next
-     * @return mixed
+     * @param  \Symfony\Component\HttpFoundation\Response  $response
+     * @return \Symfony\Component\HttpFoundation\Response
      */
-    public function handle($request, Closure $next)
+    public function handle($request, $response)
     {
-
-        // Extract extension
-        $path = $request->segment(count($request->segments()));
-        $extension = strtolower(pathinfo($path, PATHINFO_EXTENSION));
-        $filename = pathinfo($path, PATHINFO_BASENAME);
-
-        // Check if file has no extension and blocking is enabled
-        $blockNoExtension = Module::getOption('attachmentsecurity', 'block_no_extension', config('attachmentsecurity.block_no_extension'));
-        
-        if (empty($extension) && $blockNoExtension) {
-            // File has no extension and blocking is enabled
-            $blockingMode = Module::getOption('attachmentsecurity', 'blocking_mode', self::MODE_ALL);
-
-            if ($blockingMode === self::MODE_DISABLED) {
-                return $next($request);
-            }
-
-            if ($blockingMode === self::MODE_REGULAR && auth()->check() && auth()->user()->isAdmin()) {
-                return $next($request);
-            }
-
-            // Block this file (no extension)
-            return $this->blockDownload($request, $path, '', 'no_extension');
+        $blockingMode = Module::getOption('attachmentsecurity', 'blocking_mode', self::MODE_ALL);
+        if ($blockingMode === self::MODE_DISABLED) {
+            return $response;
         }
 
-        if (empty($extension)) {
-            return $next($request);
+        $attachment = $this->resolveAttachment($request);
+        if (!$attachment) {
+            // Cannot happen after core validation, but never break the download
+            return $response;
+        }
+
+        $extension = self::normalizeExtension($attachment->file_name);
+
+        // Files without extension
+        if ($extension === '') {
+            $blockNoExtension = Module::getOption('attachmentsecurity', 'block_no_extension', config('attachmentsecurity.block_no_extension'));
+            if ($blockNoExtension) {
+                return $this->blockDownload($request, $response, $attachment, '', 'no_extension');
+            }
+            return $response;
         }
 
         // Get blocked extensions (with cache clear)
@@ -71,27 +68,14 @@ class AttachmentBlocker
         $blockedExtStr = Module::getOption('attachmentsecurity', 'blocked_extensions', config('attachmentsecurity.blocked_extensions'));
         $blockedExtensions = array_filter(array_map('trim', explode(',', strtolower($blockedExtStr))));
 
-        // EXISTING LOGIC: Check if extension is directly blocked
+        // Check if extension is directly blocked
         if (in_array($extension, $blockedExtensions)) {
-
-            // Check blocking mode
-            $blockingMode = Module::getOption('attachmentsecurity', 'blocking_mode', self::MODE_ALL);
-
-            if ($blockingMode === self::MODE_DISABLED) {
-                return $next($request);
-            }
-
-            if ($blockingMode === self::MODE_REGULAR && auth()->check() && auth()->user()->isAdmin()) {
-                return $next($request);
-            }
-
-            // Block this file (existing v3.0.0 logic)
-            return $this->blockDownload($request, $path, $extension, 'regular');
+            return $this->blockDownload($request, $response, $attachment, $extension, 'regular');
         }
-        
-        // NEW LOGIC v3.2.0: Check if this is an archive that should be scanned
+
+        // Check if this is an archive that should be scanned
         $archiveScanEnabled = Module::getOption('attachmentsecurity', 'archive_scan_enabled', false);
-        
+
         // Get available archive formats from capabilities (not from archive_extensions setting)
         $archiveExtensions = [];
         if ($archiveScanEnabled) {
@@ -102,7 +86,7 @@ class AttachmentBlocker
                     foreach ($capabilities as $format => $info) {
                         if ($info['available'] ?? false) {
                             $archiveExtensions[] = $format;
-                            
+
                             // Add alternative extensions for compound formats
                             // TGZ requires both TAR and GZ
                             if ($format === 'gz' && isset($capabilities['tar']) && ($capabilities['tar']['available'] ?? false)) {
@@ -118,13 +102,55 @@ class AttachmentBlocker
                 }
             }
         }
-        
+
         if ($archiveScanEnabled && !empty($archiveExtensions) && in_array($extension, $archiveExtensions)) {
-            // This is an archive file and scanning is enabled
-            return $this->handleArchiveScan($request, $path, $extension, $blockedExtensions, $next);
+            return $this->handleArchiveScan($request, $response, $attachment, $extension, $blockedExtensions);
         }
 
-        return $next($request);
+        return $response;
+    }
+
+    /**
+     * Resolve the attachment record exactly as FreeScout's OpenController does:
+     * by id when present, otherwise by directory + file name.
+     *
+     * @param \Illuminate\Http\Request $request
+     * @return \App\Attachment|null
+     */
+    protected function resolveAttachment($request)
+    {
+        $id = $request->query('id');
+        if ($id) {
+            return \App\Attachment::find($id);
+        }
+
+        $route = $request->route();
+        if (!$route) {
+            return null;
+        }
+
+        $fileDir = $route->parameter('dir_1') . DIRECTORY_SEPARATOR
+                 . $route->parameter('dir_2') . DIRECTORY_SEPARATOR
+                 . $route->parameter('dir_3') . DIRECTORY_SEPARATOR;
+
+        return \App\Attachment::where('file_dir', $fileDir)
+            ->where('file_name', $route->parameter('file_name'))
+            ->first();
+    }
+
+    /**
+     * Get a normalized, lower-case file extension.
+     *
+     * Trailing dots and whitespace are stripped first, because Windows removes
+     * them when saving ("malware.exe." ends up as "malware.exe").
+     *
+     * @param string $filename
+     * @return string
+     */
+    public static function normalizeExtension($filename): string
+    {
+        $name = rtrim(trim((string)$filename), ". \t\r\n\0\x0B");
+        return strtolower(pathinfo($name, PATHINFO_EXTENSION));
     }
 
     /**
@@ -133,43 +159,32 @@ class AttachmentBlocker
      * Configurable behavior: can block or allow unreadable archives based on settings
      *
      * @param \Illuminate\Http\Request $request
-     * @param string $path File path
+     * @param \Symfony\Component\HttpFoundation\Response $response
+     * @param \App\Attachment $attachment
      * @param string $extension File extension
      * @param array $blockedExtensions List of blocked extensions
-     * @param \Closure $next
-     * @return mixed
+     * @return \Symfony\Component\HttpFoundation\Response
      */
-    protected function handleArchiveScan($request, $path, $extension, $blockedExtensions, $next)
+    protected function handleArchiveScan($request, $response, $attachment, $extension, $blockedExtensions)
     {
         try {
-            // Get attachment ID from query parameter
-            $attachmentId = $request->query('id');
-            
-            if (!$attachmentId) {
-                // No attachment ID, cannot scan - fail-safe: allow download
-                return $next($request);
-            }
-
-            // Get attachment file path
-            $attachment = \App\Attachment::find($attachmentId);
-            
-            if (!$attachment) {
-                // Attachment not found - fail-safe: allow download
-                return $next($request);
-            }
-
             // Get physical file path
             $filepath = storage_path('app/' . $attachment->getStorageFilePath());
             
             if (!file_exists($filepath)) {
                 // File doesn't exist - fail-safe: allow download
-                return $next($request);
+                return $response;
             }
 
             // Scan the archive
             $maxNestingDepth = Module::getOption('attachmentsecurity', 'max_nesting_depth', config('attachmentsecurity.max_nesting_depth'));
             $scanner = new ArchiveScanner();
-            $result = $scanner->scan($filepath, $blockedExtensions, $maxNestingDepth);
+            try {
+                $result = $scanner->scan($filepath, $blockedExtensions, max(0, min(2, (int)$maxNestingDepth)));
+            } finally {
+                // v3.7.0: always remove temp files, whatever path the scan took
+                $scanner->cleanupTempPaths();
+            }
 
             // Check if scanning resulted in an error
             if ($result['error']) {
@@ -178,14 +193,14 @@ class AttachmentBlocker
                 
                 if ($unreadableMode === self::UNREADABLE_MODE_BLOCK) {
                     // Block mode: block the unreadable archive
-                    return $this->blockDownload($request, $path, $extension, 'unreadable', $result);
+                    return $this->blockDownload($request, $response, $attachment, $extension, 'unreadable', $result);
                 } else {
                     // Allow mode: log error and allow download (fail-safe)
                     $this->log('ARCHIVE SCAN FAILED', [
-                        'file' => pathinfo($path, PATHINFO_BASENAME),
+                        'file' => $attachment->file_name,
                         'error' => $result['error']
                     ]);
-                    return $next($request);
+                    return $response;
                 }
             }
 
@@ -193,23 +208,31 @@ class AttachmentBlocker
             if ($result['blocked']) {
                 if ($result['encrypted']) {
                     // Encrypted archive - block it
-                    return $this->blockDownload($request, $path, $extension, 'encrypted');
+                    return $this->blockDownload($request, $response, $attachment, $extension, 'encrypted');
                 } else {
                     // Contains blocked files - block it
-                    return $this->blockDownload($request, $path, $extension, 'archive', $result);
+                    return $this->blockDownload($request, $response, $attachment, $extension, 'archive', $result);
                 }
             }
 
             // Archive is clean, allow download
-            return $next($request);
+            return $response;
 
-        } catch (\Exception $e) {
-            // Any exception during scanning - fail-safe: allow download and log
+        } catch (\Throwable $e) {
+            // v3.7.0: unexpected scanner failures follow the unreadable archives setting
+            $unreadableMode = Module::getOption('attachmentsecurity', 'unreadable_archives_mode', config('attachmentsecurity.unreadable_archives_mode'));
+
+            if ($unreadableMode === self::UNREADABLE_MODE_BLOCK) {
+                return $this->blockDownload($request, $response, $attachment, $extension, 'unreadable', [
+                    'error' => 'Scanner exception: ' . $e->getMessage(),
+                ]);
+            }
+
             $this->log('ARCHIVE SCAN EXCEPTION', [
-                'file' => pathinfo($path, PATHINFO_BASENAME),
+                'file' => $attachment->file_name,
                 'exception' => $e->getMessage()
             ]);
-            return $next($request);
+            return $response;
         }
     }
 
@@ -217,13 +240,14 @@ class AttachmentBlocker
      * Block a download and show blocked page
      *
      * @param \Illuminate\Http\Request $request
-     * @param string $path File path
+     * @param \Symfony\Component\HttpFoundation\Response $response Original download response
+     * @param \App\Attachment $attachment
      * @param string $extension File extension
      * @param string $blockType Type: 'regular', 'encrypted', 'archive', 'unreadable', 'no_extension'
      * @param array|null $scanResult Scan result for archive/unreadable blocks
-     * @return void
+     * @return \Symfony\Component\HttpFoundation\Response
      */
-    protected function blockDownload($request, $path, $extension, $blockType = 'regular', $scanResult = null)
+    protected function blockDownload($request, $response, $attachment, $extension, $blockType = 'regular', $scanResult = null)
     {
 
         // Decrypt and load the existing session from the cookie
@@ -249,16 +273,15 @@ class AttachmentBlocker
         $blockingMode = Module::getOption('attachmentsecurity', 'blocking_mode', self::MODE_ALL);
         
         if ($blockingMode === self::MODE_DISABLED) {
-            // This shouldn't happen but just in case
-            return response('', 200);
-        }
-        
-        if ($blockingMode === self::MODE_REGULAR && auth()->check() && auth()->user()->isAdmin()) {
-            // Admin bypass
-            return response('', 200);
+            return $response;
         }
 
-        $filename = pathinfo($path, PATHINFO_BASENAME);
+        if ($blockingMode === self::MODE_REGULAR && auth()->check() && auth()->user()->isAdmin()) {
+            // Admin bypass: deliver the original download
+            return $response;
+        }
+
+        $filename = $attachment->file_name;
 
         $user = 'guest';
         try {
@@ -275,18 +298,13 @@ class AttachmentBlocker
         }
 
         // Get ticket number from attachment
-        $attachmentId = $request->query('id');
         $ticketNumber = 'unknown';
-        
-        if ($attachmentId) {
-            try {
-                $attachment = \App\Attachment::find($attachmentId);
-                if ($attachment && $attachment->thread && $attachment->thread->conversation) {
-                    $ticketNumber = $attachment->thread->conversation->number;
-                }
-            } catch (\Exception $e) {
-                // Ignore
+        try {
+            if ($attachment->thread && $attachment->thread->conversation) {
+                $ticketNumber = $attachment->thread->conversation->number;
             }
+        } catch (\Exception $e) {
+            // Ignore
         }
 
         // Determine message, log, and email reason based on block type
@@ -419,12 +437,10 @@ class AttachmentBlocker
         // Generate and send blocked page
         $html = $this->generateBlockedPageHTML($message, $pageTitle, $backgroundColor);
         
-        response($html, 403)
+        return response($html, 403)
             ->header('Content-Type', 'text/html; charset=UTF-8')
             ->header('Content-Disposition', 'inline; filename="download-blocked.html"')
-            ->send();
-        
-        exit;
+            ->header('Cache-Control', 'no-store');
     }
 
     /**
@@ -437,9 +453,13 @@ class AttachmentBlocker
         $closeLabel = __('Close');
         
         // Parse background colors
+        // v3.7.0: only hex colors reach the CSS (also covers values stored by older versions)
+        if (!\Modules\AttachmentSecurity\Providers\AttachmentSecurityServiceProvider::isValidBackgroundColor(trim((string)$backgroundColor))) {
+            $backgroundColor = '#4A90E2, #5C6AC4';
+        }
         $colors = array_map('trim', explode(',', $backgroundColor));
         $color1 = $colors[0] ?? '#4A90E2';
-        $color2 = $colors[1] ?? '#5C6AC4';
+        $color2 = $colors[1] ?? $color1;
         
         return <<<HTML
 <!DOCTYPE html>

@@ -16,7 +16,7 @@ use Module;
  *
  * @package Modules\AttachmentSecurity
  * @author  Raimundo Alba
- * @version 3.4.0
+ * @version 3.7.0
  */
 class AttachmentSecurityServiceProvider extends ServiceProvider
 {
@@ -38,6 +38,22 @@ class AttachmentSecurityServiceProvider extends ServiceProvider
      */
     const UNREADABLE_MODE_BLOCK = 'block';
     const UNREADABLE_MODE_ALLOW = 'allow';
+
+    /**
+     * Default blocked page gradient
+     */
+    const DEFAULT_BACKGROUND_COLOR = '#4A90E2, #5C6AC4';
+
+    /**
+     * v3.7.0: One or two hex colors separated by a comma (#RGB, #RRGGBB or #RRGGBBAA)
+     *
+     * @param string $value
+     * @return bool
+     */
+    public static function isValidBackgroundColor($value): bool
+    {
+        return (bool)preg_match('/^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})(?:\s*,\s*#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8}))?$/i', (string)$value);
+    }
 
 
 
@@ -123,22 +139,27 @@ class AttachmentSecurityServiceProvider extends ServiceProvider
      */
     protected function registerMiddleware()
     {
-        \Eventy::addAction('middleware.web.custom_handle', function ($request, $next = null) {
-
-            // Ensure we have a valid $next closure
-            if (!$next) {
-                $next = fn($req) => $req;
-            }
+        // v3.7.0: Use the response filter instead of the request action.
+        // The filter runs AFTER FreeScout's OpenController has validated the
+        // attachment id/token, so unauthenticated or invalid requests never
+        // reach the blocker (no archive scans, no log entries, no e-mails).
+        \Eventy::addFilter('middleware.web.custom_handle.response', function ($response, $request, $next = null) {
 
             // Only process attachment download requests
             if (!$request->is('storage/attachment/*')) {
-                return $next($request);
+                return $response;
             }
 
-            // Delegate to the AttachmentBlocker middleware
+            // Only act when FreeScout actually served the file
+            $status = method_exists($response, 'getStatusCode') ? $response->getStatusCode() : 0;
+            if ($status !== 200 && $status !== 206) {
+                return $response;
+            }
+
+            // Delegate to the AttachmentBlocker
             $blocker = new AttachmentBlocker();
-            return $blocker->handle($request, $next);
-        }, 10, 2);
+            return $blocker->handle($request, $response);
+        }, 10, 3);
     }
     
 
@@ -386,6 +407,16 @@ class AttachmentSecurityServiceProvider extends ServiceProvider
                 $blockingMode = self::MODE_ALL;
             }
 
+            // v3.7.0: Validate background colors (they are inserted into CSS)
+            $backgroundColor = trim((string)$backgroundColor);
+            if (!self::isValidBackgroundColor($backgroundColor)) {
+                LoggerAttachmentSecurity::alert('[SETTINGS] Invalid background color ignored, default restored');
+                $backgroundColor = self::DEFAULT_BACKGROUND_COLOR;
+            }
+
+            // v3.7.0: Validate nesting depth (0-2, as offered in the settings page)
+            $maxNestingDepth = max(0, min(2, (int)$maxNestingDepth));
+
             // Validate unreadable archives mode
             $validUnreadableModes = [self::UNREADABLE_MODE_BLOCK, self::UNREADABLE_MODE_ALLOW];
             if (!in_array($unreadableArchivesMode, $validUnreadableModes)) {
@@ -421,6 +452,33 @@ class AttachmentSecurityServiceProvider extends ServiceProvider
                     }
                 }
             }
+
+            // v3.7.0: FreeScout's SettingsController saves $request->settings AFTER
+            // this filter, overwriting whatever is stored here with the raw form
+            // input. Write the validated values back into the request so the core
+            // stores them instead.
+            $validated = [
+                'blocked_extensions'               => $blockedExtensions,
+                'block_no_extension'               => $blockNoExtension,
+                'blocking_mode'                    => $blockingMode,
+                'block_message'                    => $blockMessage,
+                'page_title'                       => $pageTitle,
+                'background_color'                 => $backgroundColor,
+                'archive_scan_enabled'             => $archiveScanEnabled,
+                'archive_extensions'               => $archiveExtensions,
+                'max_nesting_depth'                => $maxNestingDepth,
+                'archive_block_message'            => $archiveBlockMessage,
+                'encrypted_archive_block_message'  => $encryptedArchiveBlockMessage,
+                'unreadable_archives_mode'         => $unreadableArchivesMode,
+                'unreadable_archive_block_message' => $unreadableArchiveBlockMessage,
+                'email_notifications_enabled'      => $emailNotificationsEnabled,
+                'notification_email'               => $notificationEmail,
+                'notification_subject'             => $notificationSubject,
+            ];
+            foreach ($validated as $key => $value) {
+                $settingsData[self::SETTINGS_SECTION . '.' . $key] = $value;
+            }
+            $request->merge(['settings' => $settingsData]);
 
             // Save blocked extensions
             Module::setOption(

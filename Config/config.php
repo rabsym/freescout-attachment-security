@@ -8,7 +8,7 @@
  *
  * @package Modules\AttachmentSecurity
  * @author  Raimundo Alba
- * @version 3.4.0
+ * @version 3.7.0
  */
 
 return [
@@ -97,6 +97,22 @@ return [
     'max_nesting_depth' => 1,
 
     'unreadable_archives_mode' => 'block',
+
+    /*
+    |--------------------------------------------------------------------------
+    | Archive Scan Resource Limits (v3.7.0)
+    |--------------------------------------------------------------------------
+    |
+    | Limits for a single scan, shared by all nesting levels. They apply to
+    | what the scanner actually extracts to disk (nested archives and the
+    | content of .gz/.bz2 files), not to entries that are only listed.
+    | When a limit is exceeded the archive is treated as unreadable, so it
+    | follows the 'unreadable_archives_mode' setting. Use 0 for no limit.
+    |
+    */
+    'scan_max_entries'    => 50000,
+    'scan_max_total_size' => 1024 * 1024 * 1024,  // 1 GB extracted in total
+    'scan_max_file_size'  => 500 * 1024 * 1024,   // 500 MB per extracted file
 
     /*
     |--------------------------------------------------------------------------

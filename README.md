@@ -5,8 +5,10 @@ The Attachment Security module enhances FreeScout's security by blocking downloa
 ## Features
 
 ### Core Functionality
+- ✅ **Bypass-resistant checks** (v3.7.0): Checks run after FreeScout validates the attachment token and use the file name stored in the database, so they cannot be bypassed through the URL
+- ✅ **Archive scan limits** (v3.7.0): Protection against decompression bombs with limits on entries and extracted size
 - ✅ **Improved session handling** (v3.6.0): Attempts to download blocked files are now correctly identified in logs and email notifications.
-- ✅ **Internationalization (i18n)** (v3.5.0): Spanish, French, German, Portuguese, Italian and Dutch translations included.
+- ✅ **Internationalization (i18n)** (v3.5.0): Spanish, French, German, Portuguese (Portugal and Brazil, v3.7.0), Italian and Dutch translations included.
 - ✅ **Extension-based blocking**: Block downloads by file extension (exe, php, js, etc.)
 - ✅ **Block files without extension** (v3.4.0): Optional blocking of extensionless files (readme, makefile, etc.)
 - ✅ **Email notifications** (v3.4.0): Automated alerts for blocked file incidents (requires SMTP driver) with customizable subject and variables
@@ -126,7 +128,7 @@ The module will automatically detect and use the best available method. Check th
 1. **Upload the module:**
    ```bash
    cd /var/www/html/Modules
-   tar -xzf AttachmentSecurity_v3.5.0.tar.gz
+   tar -xzf AttachmentSecurity_v3.7.0.tar.gz
    ```
 
 2. **Set permissions:**
@@ -209,9 +211,23 @@ Supports multi-format nesting (e.g., RAR inside ZIP inside TAR).
 
 **Unreadable Archives**
 
-Behavior when an archive cannot be scanned (corrupted file, invalid format, read error):
+Behavior when an archive cannot be scanned (corrupted file, invalid format, read error, scan limit exceeded):
 - **Block download** (Default): Maximum security - prevents download
 - **Allow download**: Fail-safe mode - logs error but allows download
+
+Since v3.7.0, a nested archive that cannot be scanned makes the whole archive unreadable.
+
+**Scan Limits** (v3.7.0)
+
+To protect the server against decompression bombs, each scan has limits shared by all nesting levels. They apply to what the scanner actually extracts to disk (nested archives and the content of GZ/BZ2 files), not to files that are only listed:
+
+| Limit | Default | Config key |
+|---|---|---|
+| Entries | 50,000 | `scan_max_entries` |
+| Total extracted | 1 GB | `scan_max_total_size` |
+| Per extracted file | 500 MB | `scan_max_file_size` |
+
+When a limit is exceeded the archive is treated as unreadable. The values can be changed in `Config/config.php` (`0` = no limit); clear the cache afterwards (`php artisan freescout:clear-cache`).
 
 ---
 
@@ -358,17 +374,17 @@ Click the "Reset to Defaults" button to restore all settings to their default va
 
 ### Performance Optimization
 
-The module uses an optimized middleware registration that only processes requests to attachment URLs (`storage/attachment/*`). This approach:
+The module hooks into FreeScout's response filter and only processes successful downloads of attachment URLs (`storage/attachment/*`). This approach:
 - Minimizes performance impact on regular FreeScout operations
 - Reduces unnecessary processing for non-attachment requests
 - Ensures the middleware only activates when needed
 
 ### How It Works
 
-1. **Request Filtering**: ServiceProvider checks if the request is for an attachment URL
-2. **Extension Check**: If blocked extension is detected, the download is intercepted
-3. **Page Generation**: A custom HTML page is generated with your configured message
-4. **Response**: The blocked page is returned with proper headers (HTTP 403)
+1. **Core validation**: FreeScout validates the attachment `id`/`token` as usual; invalid requests get FreeScout's own 403/404 and never reach the module
+2. **Attachment lookup**: The module loads the attachment record and takes the file name from the database (never from the URL)
+3. **Extension check**: The extension is normalized (case, trailing dots/whitespace) and checked against the blocked list; archives are scanned if enabled
+4. **Response**: If blocked, the download response is replaced by a custom HTML page (HTTP 403) with your configured message
 
 ## User Experience
 
@@ -432,12 +448,17 @@ storage/logs/attachmentsecurity.log
 [2026-03-12 10:50:00] attachmentsecurity.ALERT: [MIDDLEWARE] ARCHIVE SCAN FAILED {"file":"corrupted.zip","error":"Cannot open ZIP file"}
 ```
 
+**Archive scan limit exceeded (v3.7.0):**
+```
+[2026-12-19 18:01:00] attachmentsecurity.ALERT: [MIDDLEWARE] UNREADABLE ARCHIVE BLOCKED {"user":"user@example.com","ticket":1528,"file":"bomb.gz","error":"Archive scan limit exceeded: bomb.gz is larger than 500 MB"}
+```
+
 **Email notification validation (when not using SMTP):**
 ```
 [2026-03-12 11:00:00] attachmentsecurity.ALERT: [SETTINGS] Email notifications disabled: SMTP driver required (current driver: sendmail)
 ```
 
-The ticket number is obtained from the attachment's conversation (using the `?id=` parameter in the URL).
+The ticket number is obtained from the attachment's conversation.
 
 **Note:** Email notifications are sent silently without logging to avoid cluttering logs. Only validation errors are logged.
 
@@ -523,6 +544,14 @@ For maximum security:
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md) for detailed version history.
+
+### Version 3.7.0 (2026-12-19)
+- **Security release - all users should update**
+- Checks run after FreeScout validates the attachment token: no scans, logs or e-mails for unauthorized requests, no archive content disclosure
+- Extension checks use the stored file name and ignore trailing dots/whitespace (fixes several bypasses)
+- Archive scan limits (entries, total and per-file extracted size) against decompression bombs
+- Scanner errors follow the Unreadable Archives setting; RAR and settings hardening
+- European Portuguese (pt-PT) and Brazilian Portuguese (pt-BR) translations
 
 ### Version 3.6.0 (2026-04-25)
 - Improved session handling in middleware to ensure correct user identification when blocking attachment downloads. Agents are now properly tracked in logs and email alerts even when the session is not yet initialized at middleware execution time.

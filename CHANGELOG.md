@@ -1,5 +1,40 @@
 # Changelog - Attachment Security Module
 
+## [3.7.0] - 2026-12-19
+
+### 🔒 Security Release
+
+**All users should update.** This release fixes several issues that allowed the blocking rules to be bypassed or the module to be triggered without valid access to an attachment.
+
+**Checks now run after FreeScout validates the attachment token:**
+- The module now hooks into `middleware.web.custom_handle.response` instead of `middleware.web.custom_handle`, so it only acts on downloads that FreeScout has already authorized (valid `id`/`token`)
+- Requests without a valid token no longer trigger archive scans, log entries or email notifications, and the blocked page no longer reveals the names of files inside archives to unauthenticated visitors
+- The blocked page is now returned as a normal response instead of `send()` + `exit`
+
+**Extension checks can no longer be bypassed through the URL:**
+- The file name is taken from the attachment record in the database, not from the request URL (fixes bypasses with trailing whitespace such as `file.exe%20`, and archive scanning being skipped when the `id` parameter was removed)
+- Trailing dots and whitespace are stripped before the extension is checked (`malware.exe.` is treated as `.exe`, as Windows saves it), for direct attachments and for files inside archives
+
+**Archive scanning resource limits:**
+- New limits per scan, shared by all nesting levels: 50,000 entries, 1 GB extracted in total and 500 MB per extracted file (configurable in `Config/config.php`, `0` = no limit)
+- Decompression bombs (GZ/BZ2, nested archives) are stopped as soon as a limit is reached; the archive is then treated as unreadable
+- A nested archive that cannot be scanned (corrupted, unsupported format, limit exceeded) now makes the parent archive unreadable instead of being silently ignored
+- Temporary files are always removed, including when the request is terminated mid-scan
+
+**Error handling:**
+- Unexpected scanner errors now follow the *Unreadable Archives* setting (previously the download was always allowed)
+
+**Hardening:**
+- RAR: `--` is passed to `unrar`/`unrar-free` so entry names starting with `-` cannot be parsed as switches; `unrar-free` refuses entries with absolute or `..` paths
+- Background colors are validated as hex colors when saving and when rendering the blocked page
+- Archive nesting depth is limited to 0-2
+
+### 🌍 Internationalization
+
+- Added European Portuguese (`pt-PT`) and Brazilian Portuguese (`pt-BR`) translations
+
+---
+
 ## [3.6.0] - 2026-04-25
 
 ### 🐛 Improved User Identification for Blocked Attachment Downloads

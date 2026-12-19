@@ -12,7 +12,7 @@ use ZipArchive;
  *
  * @package Modules\AttachmentSecurity
  * @author  Raimundo Alba
- * @version 3.4.0
+ * @version 3.7.0
  */
 class ArchiveScanner
 {
@@ -22,6 +22,17 @@ class ArchiveScanner
      * @var array
      */
     protected $capabilities;
+
+    /**
+     * v3.7.0: Resource limits for one top-level scan (shared across nesting levels)
+     */
+    const LIMIT_EXCEEDED = 9001;
+    protected $maxEntries = 0;
+    protected $maxTotalSize = 0;
+    protected $maxFileSize = 0;
+    protected $entryCount = 0;
+    protected $extractedBytes = 0;
+    protected $tempPaths = [];
 
     /**
      * Constructor - Load capabilities from database
@@ -41,6 +52,13 @@ class ArchiveScanner
         } else {
             $this->capabilities = [];
         }
+
+        $this->maxEntries   = (int) config('attachmentsecurity.scan_max_entries', 50000);
+        $this->maxTotalSize = (int) config('attachmentsecurity.scan_max_total_size', 1073741824);
+        $this->maxFileSize  = (int) config('attachmentsecurity.scan_max_file_size', 524288000);
+
+        // Remove temp leftovers if the request dies mid-scan (e.g. max_execution_time)
+        register_shutdown_function([$this, 'cleanupTempPaths']);
     }
 
     /**
@@ -76,7 +94,9 @@ class ArchiveScanner
      */
     protected function isFileBlocked(string $filename, array $blockedExtensions): bool
     {
-        $extension = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+        // v3.7.0: same normalization as the direct download check
+        // (strips trailing dots/whitespace that Windows removes on extraction)
+        $extension = \Modules\AttachmentSecurity\Http\Middleware\AttachmentBlocker::normalizeExtension($filename);
         
         // Check if extension is in blocked list
         if (in_array($extension, $blockedExtensions)) {
@@ -91,6 +111,146 @@ class ArchiveScanner
         }
         
         return false;
+    }
+
+    /**
+     * v3.7.0: Build a "limit exceeded" exception (archive is then treated as unreadable)
+     */
+    protected function limitExceeded(string $message): \Exception
+    {
+        return new \Exception('Archive scan limit exceeded: ' . $message, self::LIMIT_EXCEEDED);
+    }
+
+    /**
+     * v3.7.0: Count archive entries against the per-scan limit
+     */
+    protected function countEntries(int $count = 1): void
+    {
+        $this->entryCount += $count;
+        if ($this->maxEntries > 0 && $this->entryCount > $this->maxEntries) {
+            throw $this->limitExceeded("more than {$this->maxEntries} entries");
+        }
+    }
+
+    /**
+     * v3.7.0: Count bytes written to disk against the per-scan limit
+     */
+    protected function addExtractedBytes(int $bytes): void
+    {
+        $this->extractedBytes += $bytes;
+        if ($this->maxTotalSize > 0 && $this->extractedBytes > $this->maxTotalSize) {
+            throw $this->limitExceeded('more than ' . $this->formatBytes($this->maxTotalSize) . ' extracted in total');
+        }
+    }
+
+    /**
+     * v3.7.0: Check the size of a single extracted file
+     */
+    protected function checkFileSize(int $bytes, string $name): void
+    {
+        if ($this->maxFileSize > 0 && $bytes > $this->maxFileSize) {
+            throw $this->limitExceeded(basename($name) . ' is larger than ' . $this->formatBytes($this->maxFileSize));
+        }
+    }
+
+    /**
+     * v3.7.0: Stream-copy with size limits (replacement for copy())
+     *
+     * @return bool False if source/destination cannot be opened
+     */
+    protected function copyLimited(string $source, string $dest, string $name): bool
+    {
+        $in = @fopen($source, 'rb');
+        if ($in === false) {
+            return false;
+        }
+        $out = @fopen($dest, 'wb');
+        if ($out === false) {
+            fclose($in);
+            return false;
+        }
+        $this->trackTemp($dest);
+
+        $bytes = 0;
+        try {
+            while (!feof($in)) {
+                $chunk = fread($in, 1048576);
+                if ($chunk === false || $chunk === '') {
+                    break;
+                }
+                $len = strlen($chunk);
+                $bytes += $len;
+                $this->checkFileSize($bytes, $name);
+                $this->addExtractedBytes($len);
+                if (fwrite($out, $chunk) === false) {
+                    return false;
+                }
+            }
+        } catch (\Throwable $e) {
+            @unlink($dest);
+            throw $e;
+        } finally {
+            fclose($in);
+            fclose($out);
+        }
+
+        return true;
+    }
+
+    /**
+     * v3.7.0: A nested archive that cannot be scanned makes the parent unreadable
+     * (otherwise errors and limits could be bypassed by nesting one level deeper)
+     */
+    protected function assertNestedOk(array $nestedResult, string $name): void
+    {
+        if (!empty($nestedResult['error'])) {
+            throw new \Exception('Nested archive ' . basename($name) . ': ' . $nestedResult['error']);
+        }
+    }
+
+    /**
+     * v3.7.0: Register a temp file/dir for cleanup
+     */
+    protected function trackTemp(string $path): void
+    {
+        $this->tempPaths[] = $path;
+    }
+
+    /**
+     * v3.7.0: Remove tracked temp files/dirs that still exist
+     */
+    public function cleanupTempPaths(): void
+    {
+        foreach (array_reverse($this->tempPaths) as $path) {
+            if (is_link($path) || is_file($path)) {
+                @unlink($path);
+            } elseif (is_dir($path)) {
+                $this->removeDirectory($path);
+            }
+        }
+        $this->tempPaths = [];
+    }
+
+    /**
+     * v3.7.0: Reject absolute paths and '..' segments in archive entry names
+     */
+    public static function isSafeEntryPath(string $name): bool
+    {
+        $name = str_replace('\\', '/', $name);
+        if ($name === '' || $name[0] === '/' || preg_match('#^[A-Za-z]:#', $name)) {
+            return false;
+        }
+        return !in_array('..', explode('/', $name), true);
+    }
+
+    /**
+     * v3.7.0: Human readable size for limit messages
+     */
+    protected function formatBytes(int $bytes): string
+    {
+        return $bytes >= 1073741824
+            ? round($bytes / 1073741824, 1) . ' GB'
+            : round($bytes / 1048576) . ' MB';
     }
 
     /**
@@ -231,6 +391,8 @@ class ArchiveScanner
         $tempDir = sys_get_temp_dir() . '/attachmentsecurity_' . uniqid();
         
         try {
+            $this->countEntries($zip->numFiles);
+
             for ($i = 0; $i < $zip->numFiles; $i++) {
                 $filename = $zip->getNameIndex($i);
                 
@@ -257,13 +419,19 @@ class ArchiveScanner
                         // Extract nested archive to temp location
                         if (!is_dir($tempDir)) {
                             mkdir($tempDir, 0700, true);
+                            $this->trackTemp($tempDir);
                         }
 
                         $tempFile = $tempDir . '/' . basename($filename);
                         
-                        if (copy("zip://{$filepath}#{$filename}", $tempFile)) {
+                        // v3.7.0: size limits (declared size first, then real bytes)
+                        $stat = $zip->statIndex($i);
+                        $this->checkFileSize((int)($stat['size'] ?? 0), $filename);
+
+                        if ($this->copyLimited("zip://{$filepath}#{$filename}", $tempFile, $filename)) {
                             // Recursively scan nested archive (any format)
                             $nestedResult = $this->scan($tempFile, $blockedExtensions, $maxDepth, $currentDepth + 1);
+                            $this->assertNestedOk($nestedResult, $tempFile);
                             
                             if ($nestedResult['blocked']) {
                                 if ($nestedResult['encrypted']) {
@@ -371,10 +539,10 @@ class ArchiveScanner
         foreach ($files as $file) {
             $path = $dir . '/' . $file;
             
-            if (is_dir($path)) {
+            if (is_dir($path) && !is_link($path)) {
                 $this->removeDirectory($path);
             } else {
-                unlink($path);
+                @unlink($path);
             }
         }
         
@@ -435,7 +603,7 @@ class ArchiveScanner
             $unrarPath = $this->capabilities['rar']['command'] ?? 'unrar';
             
             // Check if encrypted using test command (detects both header and content encryption)
-            $testCmd = escapeshellarg($unrarPath) . ' t -p- ' . escapeshellarg($filepath) . ' 2>&1';
+            $testCmd = escapeshellarg($unrarPath) . ' t -p- -- ' . escapeshellarg($filepath). ' 2>&1';
             $testOutput = shell_exec($testCmd);
             
             if ($testOutput && (
@@ -452,7 +620,7 @@ class ArchiveScanner
             }
             
             // List contents
-            $listCmd = escapeshellarg($unrarPath) . ' lb ' . escapeshellarg($filepath) . ' 2>&1';
+            $listCmd = escapeshellarg($unrarPath) . ' lb -- ' . escapeshellarg($filepath). ' 2>&1';
             $output = shell_exec($listCmd);
             
             if (!$output) {
@@ -465,7 +633,9 @@ class ArchiveScanner
             foreach ($lines as $line) {
                 $line = trim($line);
                 if (empty($line)) continue;
-                
+
+                $this->countEntries();
+
                 // Check if this file should be blocked (extension or no extension)
                 if ($this->isFileBlocked($line, $blockedExtensions)) {
                     $blockedFiles[] = [
@@ -483,14 +653,25 @@ class ArchiveScanner
                         // Extract and scan nested archive
                         $tempDir = sys_get_temp_dir() . '/attachmentsecurity_' . uniqid();
                         mkdir($tempDir, 0700, true);
+                        $this->trackTemp($tempDir);
                         
                         $tempFile = $tempDir . '/' . basename($line);
-                        $extractCmd = escapeshellarg($unrarPath) . ' p -inul ' . escapeshellarg($filepath) . ' ' . escapeshellarg($line) . ' > ' . escapeshellarg($tempFile) . ' 2>&1';
+                        // v3.7.0: cap the extracted size (head stops unrar once the limit is reached)
+                        // v3.7.0: '--' so entry names starting with '-' are never parsed as switches
+                        $extractCmd = escapeshellarg($unrarPath) . ' p -inul -- ' . escapeshellarg($filepath) . ' ' . escapeshellarg($line) . ' 2>/dev/null';
+                        if ($this->maxFileSize > 0) {
+                            $extractCmd .= ' | head -c ' . ($this->maxFileSize + 1);
+                        }
+                        $extractCmd .= ' > ' . escapeshellarg($tempFile);
                         shell_exec($extractCmd);
-                        
+
                         if (file_exists($tempFile)) {
+                            $this->checkFileSize((int)filesize($tempFile), $line);
+                            $this->addExtractedBytes((int)filesize($tempFile));
+
                             // Recursively scan nested archive (any format)
                             $nestedResult = $this->scan($tempFile, $blockedExtensions, $maxDepth, $currentDepth + 1);
+                            $this->assertNestedOk($nestedResult, $tempFile);
                             
                             if ($nestedResult['blocked']) {
                                 if ($nestedResult['encrypted']) {
@@ -624,9 +805,11 @@ class ArchiveScanner
                 
                 // This is a filename line
                 $filename = trim($line);
-                
+
                 if (empty($filename)) continue;
-                
+
+                $this->countEntries();
+
                 // Check if this file should be blocked (extension or no extension)
                 if ($this->isFileBlocked($filename, $blockedExtensions)) {
                     $blockedFiles[] = [
@@ -644,17 +827,34 @@ class ArchiveScanner
                         // Extract nested archive
                         $tempDir = sys_get_temp_dir() . '/attachmentsecurity_' . uniqid();
                         mkdir($tempDir, 0700, true);
+                        $this->trackTemp($tempDir);
                         
+                        // v3.7.0: never extract entries with absolute or parent-relative paths
+                        if (!self::isSafeEntryPath($filename)) {
+                            throw new \Exception('Unsafe path in RAR archive: ' . $filename);
+                        }
+
                         // Extract this specific file from the archive
-                        $extractCmd = escapeshellarg($unrarPath) . ' -x ' . escapeshellarg($filepath) . ' ' . escapeshellarg($filename) . ' ' . escapeshellarg($tempDir) . ' 2>&1';
+                        $extractCmd = escapeshellarg($unrarPath) . ' -x -- ' . escapeshellarg($filepath) . ' ' . escapeshellarg($filename) . ' ' . escapeshellarg($tempDir) . ' 2>&1';
                         exec($extractCmd, $extractOutput, $extractExitCode);
                         
                         // The extracted file will be at $tempDir/$filename (respecting internal path)
                         $tempFile = $tempDir . '/' . $filename;
-                        
+
+                        // v3.7.0: the extracted file must be inside the temp dir
+                        $realTemp = realpath($tempFile);
+                        if ($realTemp !== false && strpos($realTemp, realpath($tempDir) . DIRECTORY_SEPARATOR) !== 0) {
+                            throw new \Exception('Unsafe path in RAR archive: ' . $filename);
+                        }
+
                         if (file_exists($tempFile)) {
+                            // v3.7.0: unrar-free cannot cap output, check after extraction
+                            $this->checkFileSize((int)filesize($tempFile), $filename);
+                            $this->addExtractedBytes((int)filesize($tempFile));
+
                             // Recursively scan nested archive (any format)
                             $nestedResult = $this->scan($tempFile, $blockedExtensions, $maxDepth, $currentDepth + 1);
+                            $this->assertNestedOk($nestedResult, $tempFile);
                             
                             if ($nestedResult['blocked']) {
                                 if ($nestedResult['encrypted']) {
@@ -759,7 +959,9 @@ class ArchiveScanner
                 }
                 
                 $filename = $file->getFilename();
-                
+
+                $this->countEntries();
+
                 // Check if this file should be blocked (extension or no extension)
                 if ($this->isFileBlocked($filename, $blockedExtensions)) {
                     $blockedFiles[] = [
@@ -776,17 +978,20 @@ class ArchiveScanner
                     // Extract nested archive
                     if (!is_dir($tempDir)) {
                         mkdir($tempDir, 0700, true);
+                        $this->trackTemp($tempDir);
                     }
                     
                     $tempFile = $tempDir . '/' . basename($filename);
                     
                     try {
                         // Extract file
-                        copy('phar://' . $filepath . '/' . $filename, $tempFile);
+                        $this->checkFileSize((int)$file->getSize(), $filename);
+                        $this->copyLimited('phar://' . $filepath . '/' . $filename, $tempFile, $filename);
                         
                         if (file_exists($tempFile)) {
                             // Recursively scan nested archive using main scan() method
                             $nestedResult = $this->scan($tempFile, $blockedExtensions, $maxDepth - 1);
+                            $this->assertNestedOk($nestedResult, $tempFile);
                             
                             if ($nestedResult['blocked']) {
                                 if ($nestedResult['encrypted']) {
@@ -807,8 +1012,8 @@ class ArchiveScanner
                             unlink($tempFile);
                         }
                     } catch (\Exception $e) {
-                        // If extraction fails, continue with other files
-                        continue;
+                        // v3.7.0: limits and nested-archive errors must not be ignored
+                        throw $e;
                     }
                 }
             }
@@ -827,6 +1032,9 @@ class ArchiveScanner
             }
             
         } catch (\Exception $e) {
+            if (!empty($tempDir) && is_dir($tempDir)) {
+                $this->removeDirectory($tempDir);
+            }
             $errorMsg = $e->getMessage();
             
             // Sanitize error message (remove newlines, tabs, excessive spaces)
@@ -869,6 +1077,7 @@ class ArchiveScanner
         try {
             // Create temp file for decompressed content
             $tempFile = tempnam(sys_get_temp_dir(), 'as_decompress_');
+            $this->trackTemp($tempFile);
             
             if ($type === 'gz') {
                 // Validate GZ magic signature before attempting decompression
@@ -917,6 +1126,10 @@ class ArchiveScanner
                         break;
                     }
                     $bytesWritten += $written;
+
+                    // v3.7.0: decompression bomb protection
+                    $this->checkFileSize($bytesWritten, $originalName ?: basename($filepath));
+                    $this->addExtractedBytes($written);
                 }
 
 
@@ -970,6 +1183,10 @@ class ArchiveScanner
                         break;
                     }
                     $bytesWritten += $written;
+
+                    // v3.7.0: decompression bomb protection
+                    $this->checkFileSize($bytesWritten, $originalName ?: basename($filepath));
+                    $this->addExtractedBytes($written);
                 }
 
                 bzclose($bz);
@@ -1015,9 +1232,11 @@ class ArchiveScanner
                     // For GZ/BZ2, call scanSimpleCompressed directly to preserve original name
                     if ($extension === 'gz' || $extension === 'bz2') {
                         $nestedResult = $this->scanSimpleCompressed($tempFile, $blockedExtensions, $maxDepth, $currentDepth + 1, $extension, $originalFilename);
+                        $this->assertNestedOk($nestedResult, $tempFile);
                     } else {
                         // For other formats (zip, rar, tar), use scan()
                         $nestedResult = $this->scan($tempFile, $blockedExtensions, $maxDepth, $currentDepth + 1);
+                        $this->assertNestedOk($nestedResult, $tempFile);
                     }
                     
                     if ($nestedResult['blocked']) {
@@ -1056,6 +1275,9 @@ class ArchiveScanner
             }
             
         } catch (\Exception $e) {
+            if (!empty($tempFile) && file_exists($tempFile)) {
+                @unlink($tempFile);
+            }
             $result['error'] = $e->getMessage();
             $result['blocked'] = false;
         }
